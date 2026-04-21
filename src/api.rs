@@ -9,7 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde_json::json;
 use tracing::{debug, info};
 use uuid::Uuid;
 
@@ -73,10 +75,16 @@ pub async fn list_buckets(State(store): State<SharedStore>) -> Response {
 pub async fn create_bucket(
     State(store): State<SharedStore>,
     Path(bucket): Path<String>,
+    headers: HeaderMap,
 ) -> Response {
 
-    info!("Creating bucket");
-    match store.create_bucket(&bucket).await {
+    let bucket_type = match headers.get("x-vaporstore-bucket-type").and_then(|h| h.to_str().ok()) {
+        Some("storage") => crate::storage::BucketType::Storage,
+        _ => crate::storage::BucketType::Cache,
+    };
+
+    info!("Creating bucket {} with type {:?}", bucket, bucket_type);
+    match store.create_bucket_with_type(&bucket, bucket_type).await {
         Ok(_) => {
             let req_id = request_id();
             let now = Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
@@ -206,7 +214,16 @@ pub async fn post_object(
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         
-        let metadata = HashMap::new(); // Simplify for now
+        // Collect x-amz-meta-* headers
+        let mut metadata = HashMap::new();
+        for (name, value) in headers.iter() {
+            let name_str = name.as_str().to_lowercase();
+            if name_str.starts_with("x-amz-meta-") {
+                if let Ok(val_str) = value.to_str() {
+                    metadata.insert(name_str, val_str.to_string());
+                }
+            }
+        }
 
         match store.create_multipart_upload(&bucket, &key, content_type, metadata).await {
             Ok(upload_id) => {
@@ -220,20 +237,35 @@ pub async fn post_object(
         }
     } else if let Some(upload_id) = params.get("uploadId") {
         // Complete Multipart Upload
-        // Very basic XML parser for <CompleteMultipartUpload>
         let xml_str = String::from_utf8_lossy(&body);
-        let mut parts = Vec::new();
-        let mut cur_part_num = None;
-        for line in xml_str.split('<') {
-            if line.starts_with("PartNumber>") {
-                cur_part_num = line.trim_start_matches("PartNumber>").split('<').next().and_then(|s| s.parse::<usize>().ok());
-            } else if line.starts_with("ETag>") {
-                if let Some(num) = cur_part_num {
-                    let etag = line.trim_start_matches("ETag>").split('<').next().unwrap_or("").to_string();
-                    parts.push((num, etag));
-                    cur_part_num = None;
-                }
+        let mut parts_map = HashMap::new(); // Use map to deduplicate by PartNumber
+        
+        // Robust XML parsing for <PartNumber> and <ETag>
+        let re_part = Regex::new(r"(?i)<Part>[\s\S]*?<PartNumber>\s*(\d+)\s*</PartNumber>[\s\S]*?<ETag>\s*([^<]+?)\s*</ETag>[\s\S]*?</Part>").unwrap();
+        
+        for cap in re_part.captures_iter(&xml_str) {
+            if let (Ok(num), etag) = (cap[1].parse::<usize>(), cap[2].trim_matches('"').to_string()) {
+                parts_map.insert(num, etag);
             }
+        }
+
+        // Alternative check if regex fails
+        if parts_map.is_empty() {
+             let re_num = Regex::new(r"(?i)<PartNumber>\s*(\d+)\s*</PartNumber>").unwrap();
+             let re_etag = Regex::new(r#"(?i)<ETag>\s*"?([^"<]+)"?\s*</ETag>"#).unwrap();
+             
+             let nums: Vec<usize> = re_num.captures_iter(&xml_str).map(|c| c[1].parse().unwrap_or(0)).collect();
+             let etags: Vec<String> = re_etag.captures_iter(&xml_str).map(|c| c[1].to_string()).collect();
+             
+             for (n, e) in nums.into_iter().zip(etags.into_iter()) {
+                 if n > 0 { parts_map.insert(n, e); }
+             }
+        }
+
+        let parts: Vec<(usize, String)> = parts_map.into_iter().collect();
+
+        if parts.is_empty() {
+            info!("Warning: No parts discovered in CompleteMultipartUpload XML payload. Body: {}", xml_str);
         }
         
         match store.complete_multipart_upload(&bucket, &key, upload_id, parts).await {
@@ -251,6 +283,31 @@ pub async fn post_object(
     }
 }
 
+fn strip_aws_chunked(body: Bytes) -> Bytes {
+    let mut data = Vec::new();
+    let mut i = 0;
+    while i < body.len() {
+        let mut header_end = i;
+        while header_end + 1 < body.len() && !(body[header_end] == b'\r' && body[header_end + 1] == b'\n') {
+            header_end += 1;
+        }
+        if header_end + 1 >= body.len() { break; }
+        
+        let header_str = String::from_utf8_lossy(&body[i..header_end]);
+        let hex_size = header_str.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(hex_size, 16).unwrap_or(0);
+        
+        if chunk_size == 0 { break; }
+        
+        i = header_end + 2;
+        if i + chunk_size > body.len() { break; }
+        
+        data.extend_from_slice(&body[i..i + chunk_size]);
+        i += chunk_size + 2;
+    }
+    Bytes::from(data)
+}
+
 /// PUT /{bucket}/{key} — Upload object or part
 #[debug_handler]
 pub async fn put_object(
@@ -258,8 +315,14 @@ pub async fn put_object(
     Path((bucket, key)): Path<(String, String)>,
     Query(params): Query<HashMap<String, String>>,
     headers: HeaderMap,
-    body: Bytes,
+    mut body: Bytes,
 ) -> Response {
+    if let Some(amz_sha) = headers.get("x-amz-content-sha256") {
+        if amz_sha.to_str().unwrap_or("").contains("STREAMING-AWS4-HMAC-SHA256-PAYLOAD") {
+            body = strip_aws_chunked(body);
+        }
+    }
+
     if let (Some(upload_id), Some(part_str)) = (params.get("uploadId"), params.get("partNumber")) {
         if let Ok(part_number) = part_str.parse::<usize>() {
             return match store.upload_part(&bucket, &key, upload_id, part_number, body).await {
@@ -398,8 +461,10 @@ pub async fn get_object(
                 status,
                 [
                     (header::CONTENT_TYPE.as_str(), obj.content_type.as_str()),
+                    (header::CONTENT_LENGTH.as_str(), body.len().to_string().as_str()),
                     (header::ETAG.as_str(), etag_val.as_str()),
                     (header::LAST_MODIFIED.as_str(), last_modified.as_str()),
+                    (header::ACCEPT_RANGES.as_str(), "bytes"),
                     ("x-amz-request-id", req_id.as_str()),
                     ("Expires", expires.as_str()),
                 ],
@@ -408,10 +473,12 @@ pub async fn get_object(
 
             if !content_range.is_empty() {
                 res.headers_mut().insert(header::CONTENT_RANGE, content_range.parse().unwrap());
-                res.headers_mut().insert(
-                    header::ACCEPT_RANGES,
-                    axum::http::HeaderValue::from_static("bytes"),
-                );
+            }
+
+            for (k, v) in &obj.metadata {
+                if let (Ok(name), Ok(val)) = (axum::http::HeaderName::from_bytes(k.as_bytes()), axum::http::HeaderValue::from_str(v)) {
+                    res.headers_mut().insert(name, val);
+                }
             }
 
             res
@@ -441,7 +508,7 @@ pub async fn head_object(
             let etag_val = format!("\"{}\"", obj.etag);
             let last_modified = obj.last_modified.format("%a, %d %b %Y %H:%M:%S GMT").to_string();
 
-            (
+            let mut res = (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE.as_str(), obj.content_type.as_str()),
@@ -451,7 +518,15 @@ pub async fn head_object(
                     ("x-amz-request-id", req_id.as_str()),
                 ],
             )
-                .into_response()
+                .into_response();
+
+            for (k, v) in &obj.metadata {
+                if let (Ok(name), Ok(val)) = (axum::http::HeaderName::from_bytes(k.as_bytes()), axum::http::HeaderValue::from_str(v)) {
+                    res.headers_mut().insert(name, val);
+                }
+            }
+
+            res
         }
         Err(crate::storage::StoreError::NoSuchKey(_)) | Err(crate::storage::StoreError::NoSuchBucket(_)) => {
             StatusCode::NOT_FOUND.into_response()
@@ -489,7 +564,7 @@ pub async fn delete_object(
 
 // ─── Health handler ───────────────────────────────────────────────────────────
 
-static START_TIME: std::sync::OnceLock<chrono::DateTime<Utc>> = std::sync::OnceLock::new();
+static START_TIME: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new();
 
 fn uptime_secs() -> i64 {
     let start = START_TIME.get_or_init(Utc::now);

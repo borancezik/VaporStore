@@ -5,6 +5,8 @@ use tracing::info;
 use vaporstore::{
     app_with_config, config::Config,
     hybrid::HybridBackend,
+    disk::DiskBackend,
+    tiered::TieredBackend,
     storage::{InMemoryBackend, StorageBackend},
 };
 use socket2::{Domain, Protocol, Socket, Type};
@@ -32,19 +34,32 @@ async fn main() {
     let snapshot_interval = config.snapshot_interval_seconds;
 
     // ── Choose backend ────────────────────────────────────────────────────────
-    let hybrid: Option<Arc<HybridBackend>>;
     let store: Arc<dyn StorageBackend + Send + Sync>;
+    let hybrid: Option<Arc<HybridBackend>> = None; // For legacy WAL if needed later
 
-    if persistence_enabled {
-        info!("Disk persistence ENABLED (dir: {})", config.data_dir);
-        let hb = Arc::new(HybridBackend::load(config.clone()));
-        hybrid = Some(Arc::clone(&hb));
-        store = hb;
+    info!("Initializing Tiered Architecture: Disk + Memory Cache");
+    
+    // Create cache backend
+    let cache_backend: Arc<dyn StorageBackend + Send + Sync> = if persistence_enabled {
+        info!("Legacy Disk WAL persistence ENABLED for Cache (dir: {})", config.data_dir);
+        Arc::new(HybridBackend::load(config.clone()))
     } else {
-        info!("Disk persistence DISABLED (in-memory only)");
-        hybrid = None;
-        store = Arc::new(InMemoryBackend::with_config(config.clone()));
-    }
+        info!("Legacy Disk WAL persistence DISABLED for Cache");
+        Arc::new(InMemoryBackend::with_config(config.clone()))
+    };
+
+    // Create storage backend
+    let storage_backend: Arc<dyn StorageBackend + Send + Sync> = Arc::new(DiskBackend::new(config.clone()).await);
+
+    // Create tiered backend
+    let tiered_store = Arc::new(TieredBackend::new(cache_backend, storage_backend));
+    
+    // Hydrate tiered backend to discover existing buckets from both layers
+    tiered_store.hydrate().await;
+    
+    store = tiered_store;
+    // If WAL is needed to shutdown gracefully, we would need to track it.
+
 
     // ── Background TTL reaper ─────────────────────────────────────────────────
     {

@@ -6,11 +6,12 @@ Minimal, fast, S3-compatible object storage with optional disk persistence. Writ
 
 ### Core Features
 -   **S3 Compatibility**: Supports AWS CLI and SDKs (path-style addressing).
--   **Optional Persistence**: Hybrid storage with in-memory speed and optional disk backup (Snapshot + WAL).
--   **Multipart Uploads**: `CreateMultipartUpload`, `UploadPart`, and `CompleteMultipartUpload` support.
+-   **Tiered Storage**: Hybrid architecture supporting both `Cache` (In-Memory/WAL) and permanent `Storage` (direct flat-file persistence) buckets.
+-   **Robust Multipart Uploads**: Efficient chunk-by-chunk disk persistence (`Create`, `UploadPart`, `Complete`, `Abort`) with streaming ETag hashing and automated cleanup of orphaned (abandoned) incomplete multipart chunks.
 -   **Range Requests**: Stream media files using `Range: bytes=X-Y`.
 -   **CopyObject**: Support for `x-amz-copy-source` headers.
--   **Bucket Validation**: Enforces S3 naming rules (3-63 characters, lowercase alphanumeric).
+-   **Custom Metadata**: Full compliance in reading (`x-amz-meta-*`) user-defined metadata via `HEAD`/`GET` requests and adhering to `x-amz-meta-ttl-seconds`.
+-   **Bucket Validation & Location Constraint**: Enforces S3 naming rules, configurable storage-class routing using S3 `LocationConstraint`.
 
 ### Observability & Monitoring
 -   **Prometheus Metrics**: Full metrics at `/metrics` including:
@@ -132,16 +133,21 @@ client.PutObject(ctx, &s3.PutObjectInput{
 })
 ```
 
-## Persistence (Experimental)
+## Tiered Storage Architecture
 
-VaporStore uses a **Hybrid Storage** model when persistence is enabled (`VAPORSTORE_PERSISTENCE=true`):
+VaporStore utilizes a robust **Tiered Architecture** when persistence is enabled (`VAPORSTORE_PERSISTENCE=true`). It introduces two parallel backends routing traffic based on the bucket creation parameters (`LocationConstraint` or `x-vaporstore-bucket-type` HTTP header):
 
-1.  **Snapshot**: A full state dump saved to disk during graceful shutdown or at regular intervals.
-2.  **WAL (Write-Ahead Log)**: Every mutation (Put, Delete, CreateBucket) is logged to an append-only file before being applied in-memory.
-3.  **Async WAL Writer**: Batches 100 entries with 50ms periodic flush for better throughput.
-4.  **Recovery**: On startup, VaporStore loads the latest snapshot and replays all WAL entries since that snapshot to restore the exact state.
+### 1. Cache Backend (In-Memory + WAL)
+- Built for ephemeral data requiring extreme read/write speeds.
+- Employs an Async WAL (Write-Ahead Log) mechanism and periodic Snapshots to survive crashes.
+- Automatically evicts least recently utilized items upon hitting memory limits.
 
-This ensures durability while maintaining the performance of in-memory storage.
+### 2. Disk Storage Backend (Permanent Local File-System)
+- Objects are cleanly persisted directly onto OS paths (as single files paired with JSON meta nodes).
+- Designed for scale, handling gigantic **Multipart Uploads** effortlessly using stream-to-disk pipelines instead of hoarding chunks into process memory.
+- **Stateful Session Hydration**: VaporStore intelligently rescues active multipart upload sessions upon server restarts. Disruption to the container does not corrupt or abort in-progress multipart transfers; clients can seamlessly resume uploading chunks as soon as the server re-hydrates `_uploads`.
+- Safe chunk deduplication and native parsing of `aws-chunked` (e.g. `STREAMING-AWS4-HMAC-SHA256-PAYLOAD`) encoding bypasses payload corruption.
+- Built-in **TTL & Orphan Reaper**: Operates a background cycle deleting normal objects past their explicit `x-amz-meta-ttl-seconds` expiry. Furthermore, it works synergistically with Session Hydration by safely garbage-collecting orphaned (abandoned) multipart staging directories older than 24 hours, guaranteeing zero disk or memory bloat over time.
 
 ## Memory Management
 

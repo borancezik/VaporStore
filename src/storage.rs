@@ -97,9 +97,20 @@ pub struct ListResult {
 
 use async_trait::async_trait;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum BucketType {
+    Cache,
+    Storage,
+}
+
 #[async_trait]
 pub trait StorageBackend: Send + Sync {
     async fn create_bucket(&self, bucket: &str) -> Result<(), StoreError>;
+    
+    async fn create_bucket_with_type(&self, bucket: &str, _btype: BucketType) -> Result<(), StoreError> {
+        self.create_bucket(bucket).await
+    }
+    
     async fn delete_bucket(&self, bucket: &str) -> Result<(), StoreError>;
     async fn list_buckets(&self) -> Vec<(String, DateTime<Utc>)>;
     async fn bucket_exists(&self, bucket: &str) -> bool;

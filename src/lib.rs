@@ -8,6 +8,8 @@ pub mod lru;
 pub mod metrics;
 pub mod persistence;
 pub mod storage;
+pub mod tiered;
+pub mod disk;
 pub mod xml;
 
 use axum::{
